@@ -23,9 +23,7 @@ function useFontAwesome() {
 // ─── Helper: resolve avatar URL ───────────────────────────────────────────────
 function resolveAvatarUrl(avatar?: string | null): string | undefined {
   if (!avatar) return undefined;
-  if (avatar.startsWith('http://') || avatar.startsWith('https://')) return avatar;
-  const base = process.env.NEXT_PUBLIC_API_URL?.replace('/api', '') ?? '';
-  return `${base}${avatar}`;
+  return avatar;
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────

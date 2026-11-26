@@ -60,8 +60,7 @@ function formatTime(d?: string) {
 
 function resolveAvatar(avatar?: string | null) {
   if (!avatar) return undefined;
-  if (avatar.startsWith("http")) return avatar;
-  return `${process.env.NEXT_PUBLIC_API_URL?.replace("/api", "") ?? ""}${avatar}`;
+  return avatar;
 }
 
 function initials(name = "") {

@@ -526,6 +526,29 @@ function Toast({ msg, ok, onDone }: { msg: string; ok: boolean; onDone: () => vo
 
 type EnrollStatus = 'enrolled' | 'pending' | 'rejected' | 'none';
 
+function getEnrollmentRequestStatus(raw: unknown, courseId: string): EnrollStatus {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null;
+  const response = isRecord(raw) ? raw : {};
+  const body = isRecord(response.data) ? response.data : {};
+  const nested = isRecord(body.data) ? body.data : {};
+  const requests = Array.isArray(nested.requests) ? nested.requests
+    : Array.isArray(body.requests) ? body.requests
+    : Array.isArray(body.data) ? body.data
+    : Array.isArray(body) ? body
+    : [];
+  const request = requests.find((item) => {
+    if (!isRecord(item)) return false;
+    const course = isRecord(item.course) ? item.course : {};
+    return String(item.courseId ?? course.id ?? '') === String(courseId);
+  });
+  if (!isRecord(request)) return 'none';
+  if (request.status === 'APPROVED') return 'enrolled';
+  if (request?.status === 'PENDING') return 'pending';
+  if (request?.status === 'REJECTED') return 'rejected';
+  return 'none';
+}
+
 function EnrollGate({
   course,
   enrollStatus,
@@ -1519,19 +1542,20 @@ export default function StudentCoursePage() {
     const cKey = courseDetailCacheKey(courseId);
     const eKey = enrollmentsCacheKey(user.id);
     const pKey = progressCacheKey(user.id, courseId);
+    const rKey = CACHE_KEYS.enrollmentRequests(user.id);
 
     const cachedCourse   = cache.get<Course>(cKey);
     const cachedEnroll   = cache.get<string[]>(eKey);
     const cachedProgress = cache.get<string[]>(pKey);
+    const cachedRequests = cache.get<any>(rKey);
 
     if (cachedCourse) {
       setCourse(cachedCourse);
-      // Check enrollment: prefer the course's own enrollments list, fall back to cached IDs
       const enrolledFromCourse = isCourseEnrolledFromRaw(cachedCourse, user!.id);
       const enrolledFromCache  = cachedEnroll ? cachedEnroll.map(String).includes(String(courseId)) : false;
       const enrolled = enrolledFromCourse || enrolledFromCache;
       setIsEnrolled(enrolled);
-      setEnrollStatus(enrolled ? 'enrolled' : 'none');
+      setEnrollStatus(enrolled ? 'enrolled' : getEnrollmentRequestStatus(cachedRequests, courseId));
       if (cachedProgress) setProgress(new Set(cachedProgress));
 
       const builtModules = attachCourseItems(
@@ -1548,7 +1572,8 @@ export default function StudentCoursePage() {
       const allFresh =
         !cache.isStale(cKey) &&
         (!cachedEnroll || !cache.isStale(eKey)) &&
-        (!cachedProgress || !cache.isStale(pKey));
+        (!cachedProgress || !cache.isStale(pKey)) &&
+        cachedRequests !== null && !cache.isStale(rKey);
 
       if (allFresh) { setLoading(false); return; }
       setRevalidating(true);
@@ -1560,10 +1585,13 @@ export default function StudentCoursePage() {
 
     try {
       const needsEnrollFetch = !cachedEnroll || cache.isStale(eKey);
+      const needsRequestsFetch = !cachedRequests || cache.isStale(rKey);
       const [courseRes, meRes, requestsRes] = await Promise.all([
         api.getCourseById(courseId),
         needsEnrollFetch ? api.me() : Promise.resolve(null),
-        api.getMyEnrollmentRequests().catch(() => null),
+        needsRequestsFetch
+          ? cache.fetch(rKey, () => api.getMyEnrollmentRequests(), TTL.SHORT)
+          : Promise.resolve(cachedRequests),
       ]);
 
       const raw = (courseRes as any).data;
@@ -1609,20 +1637,7 @@ export default function StudentCoursePage() {
       if (enrolled) {
         setEnrollStatus('enrolled');
       } else {
-        const reqData = (requestsRes as any)?.data;
-        const reqList: any[] =
-          Array.isArray(reqData?.data?.requests) ? reqData.data.requests :
-          Array.isArray(reqData?.requests) ? reqData.requests :
-          Array.isArray(reqData?.data) ? reqData.data :
-          Array.isArray(reqData) ? reqData : [];
-        const match = reqList.find((r: any) => String(r.courseId || r.course?.id) === String(courseId));
-        if (match?.status === 'PENDING') {
-          setEnrollStatus('pending');
-        } else if (match?.status === 'REJECTED') {
-          setEnrollStatus('rejected');
-        } else {
-          setEnrollStatus('none');
-        }
+        setEnrollStatus(getEnrollmentRequestStatus(requestsRes, courseId));
       }
 
       if (opts.setActive && builtModules.length && !activeItem) {
@@ -2161,18 +2176,9 @@ export default function StudentCoursePage() {
                 </div>
                 {isEnrolled && (
                   <button
-                    onClick={async () => {
-                      try {
-                        await api.unenrollCourse(courseId);
-                        setIsEnrolled(false);
-                        setProgress(new Set());
-                        if (user?.id) invalidateCourseData(user.id);
-                        showToast('Unenrolled from course.', true);
-                      } catch (e: any) {
-                        showToast(e.message || 'Failed', false);
-                      }
-                    }}
-                    className="w-full mt-1 py-2 text-xs font-semibold text-red-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors">
+                    onClick={handleCancelEnrollment}
+                    disabled={enrolling}
+                    className="w-full mt-1 py-2 text-xs font-semibold text-red-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50">
                     Unenroll from course
                   </button>
                 )}

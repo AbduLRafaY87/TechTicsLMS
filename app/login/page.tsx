@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '../components/AuthProvider';
 import logoImage from '@/public/logo.png';
+import { getSupabaseClient } from '@/lib/supabase';
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
@@ -62,13 +63,22 @@ export default function LoginPage() {
       } else {
         router.replace('/dashboard');
       }
-    } catch (err: any) {
-      // Backend returns code: 'EMAIL_NOT_VERIFIED' when email isn't confirmed
-      if (err?.code === 'EMAIL_NOT_VERIFIED' || err?.message?.includes('verify your email')) {
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err : new Error('Unable to sign in.');
+      const code = typeof err === 'object' && err !== null && 'code' in err
+        ? err.code
+        : undefined;
+      // Supabase returns email_not_confirmed when email confirmation is required.
+      if (
+        code === 'email_not_confirmed'
+        || code === 'EMAIL_NOT_VERIFIED'
+        || error.message.toLowerCase().includes('email not confirmed')
+        || error.message.toLowerCase().includes('verify your email')
+      ) {
         setUnverified(true);
-        setError(err.message);
+        setError(error.message);
       } else {
-        setError(err.message);
+        setError(error.message);
       }
     } finally {
       setLoading(false);
@@ -78,18 +88,12 @@ export default function LoginPage() {
   const handleResend = async () => {
     setResendStatus('sending');
     try {
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/auth/resend-verification`,
-        {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body:    JSON.stringify({ email }),
-        }
-      );
-      await res.json();
+      const { error } = await getSupabaseClient().auth.resend({ type: 'signup', email });
+      if (error) throw error;
       setResendStatus('sent');
-    } catch {
+    } catch (err) {
       setResendStatus('idle');
+      setError(err instanceof Error ? err.message : 'Unable to resend the confirmation email.');
     }
   };
 
@@ -168,7 +172,7 @@ export default function LoginPage() {
         {unverified && (
           <div className="bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-3 mb-3">
             <p className="text-amber-700 text-[13px] font-medium mb-2">
-              Didn't get the email?
+              Didn&apos;t get the email?
             </p>
             {resendStatus === 'sent' ? (
               <p className="text-green-600 text-[13px] font-semibold">

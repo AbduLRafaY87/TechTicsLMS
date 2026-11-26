@@ -1,9 +1,10 @@
 "use client";
 
-import { useState, CSSProperties, FC, FormEvent, Suspense } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useState, useEffect, CSSProperties, FC, FormEvent, Suspense } from 'react';
+import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import logoImage from '@/public/logo.png';
+import { getSupabaseClient } from '@/lib/supabase';
 
 export default function ResetPasswordPage() {
   return (
@@ -14,9 +15,7 @@ export default function ResetPasswordPage() {
 }
 
 function ResetPasswordForm() {
-  const router       = useRouter();
-  const searchParams = useSearchParams();
-  const token        = searchParams.get('token');
+  const router = useRouter();
 
   const [password, setPassword]     = useState('');
   const [confirm, setConfirm]       = useState('');
@@ -25,9 +24,19 @@ function ResetPasswordForm() {
   const [loading, setLoading]       = useState(false);
   const [error, setError]           = useState('');
   const [success, setSuccess]       = useState(false);
+  const [hasRecoverySession, setHasRecoverySession] = useState<boolean | null>(null);
 
-  // If no token in URL, show an error immediately
-  const missingToken = !token;
+  useEffect(() => {
+    let active = true;
+    void getSupabaseClient().auth.getSession().then(({ data, error: sessionError }) => {
+      if (!active) return;
+      if (sessionError) setError(sessionError.message);
+      setHasRecoverySession(Boolean(data.session));
+    });
+    return () => { active = false; };
+  }, []);
+
+  const missingToken = hasRecoverySession === false;
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -39,20 +48,12 @@ function ResetPasswordForm() {
 
     setLoading(true);
     try {
-      const res  = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/auth/reset-password`,
-        {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body:    JSON.stringify({ token, password }),
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || 'Something went wrong.');
+      const { error: updateError } = await getSupabaseClient().auth.updateUser({ password });
+      if (updateError) throw updateError;
       setSuccess(true);
       setTimeout(() => router.replace('/login'), 3000);
-    } catch (err: any) {
-      setError(err.message || 'An error occurred. Please try again.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'An error occurred. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -60,6 +61,9 @@ function ResetPasswordForm() {
 
   return (
     <div style={s.page}>
+      {hasRecoverySession === null ? (
+        <div style={s.card} />
+      ) : (
       <div style={s.formSide}>
         <form style={s.card} onSubmit={handleSubmit} noValidate>
 
@@ -193,6 +197,7 @@ function ResetPasswordForm() {
           </Link>
         </form>
       </div>
+      )}
 
       <style>{`
         @keyframes spin { to { transform: rotate(360deg); } }

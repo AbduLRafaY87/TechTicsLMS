@@ -57,9 +57,7 @@ function formatDate(dateStr: string): string {
 
 function resolveImageUrl(url?: string | null): string | undefined {
   if (!url) return undefined;
-  if (url.startsWith("http://") || url.startsWith("https://")) return url;
-  const base = process.env.NEXT_PUBLIC_API_URL?.replace("/api", "") ?? "";
-  return `${base}${url}`;
+  return url;
 }
 
 function teacherInitials(name?: string): string {

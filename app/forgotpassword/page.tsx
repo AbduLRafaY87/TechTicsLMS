@@ -1,13 +1,11 @@
 "use client";
 
 import { useState, CSSProperties, FC, FormEvent } from 'react';
-import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import logoImage from '@/public/logo.png';
+import { getSupabaseClient } from '@/lib/supabase';
 
 export default function ForgotPasswordPage() {
-  const router = useRouter();
-
   const [email, setEmail]     = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState('');
@@ -24,20 +22,14 @@ export default function ForgotPasswordPage() {
 
     setLoading(true);
     try {
-      const res  = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/auth/forgot-password`,
-        {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body:    JSON.stringify({ email }),
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || 'Something went wrong.');
+      const { error } = await getSupabaseClient().auth.resetPasswordForEmail(email, {
+        redirectTo: `${window.location.origin}/reset-password`,
+      });
+      if (error) throw error;
       setSuccess(true);
       setEmail('');
-    } catch (err: any) {
-      setError(err.message || 'An error occurred. Please try again.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'An error occurred. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -56,7 +48,7 @@ export default function ForgotPasswordPage() {
           <div style={s.formHead}>
             <h1 style={s.title}>Forgot Password?</h1>
             <p style={s.sub}>
-              No worries! Enter your email and we'll send you a link to reset your password.
+              No worries! Enter your email and we&apos;ll send you a link to reset your password.
             </p>
           </div>
 

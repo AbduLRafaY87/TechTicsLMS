@@ -26,6 +26,7 @@ export const CACHE_KEYS = {
   assignments: (userId: string) => `assignments:${userId}`,
   discussions: (userId: string) => `discussions:${userId}`,
   enrollments: (userId: string) => `enrollments:${userId}`,
+  enrollmentRequests: (userId: string) => `enrollment-requests:${userId}`,
   teacherDashboard: (userId: string) => `teacher:dashboard:${userId}`,
   teacherCourses: (userId: string, query = '') => `teacher:courses:${userId}:${query}`,
   teacherStudents: (userId: string) => `teacher:students:${userId}`,
@@ -134,9 +135,11 @@ export function prefetchProgress(userId: string) {
 /** Call after enrollment/unenrollment */
 export function invalidateCourseData(userId: string) {
   cache.invalidatePrefix('courses:');
+  cache.invalidatePrefix('course:');
   cache.invalidate(CACHE_KEYS.profile(userId));
   cache.invalidate(CACHE_KEYS.dashboard(userId));
   cache.invalidate(CACHE_KEYS.enrollments(userId));
+  cache.invalidate(CACHE_KEYS.enrollmentRequests(userId));
 }
 
 /** Call after marking a lesson complete */

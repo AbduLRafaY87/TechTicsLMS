@@ -4,6 +4,7 @@ import { useEffect, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import logoImage from '@/public/logo.png';
+import { getSupabaseClient } from '@/lib/supabase';
 
 type Status = 'loading' | 'success' | 'expired' | 'invalid' | 'already_verified';
 
@@ -22,7 +23,8 @@ export default function VerifyEmailPage() {
 function VerifyEmailContent() {
   const searchParams = useSearchParams();
   const router       = useRouter();
-  const token        = searchParams.get('token');
+  const errorCode    = searchParams.get('error_code');
+  const expiredLink = errorCode === 'otp_expired';
 
   const [status, setStatus]   = useState<Status>('loading');
   const [message, setMessage] = useState('');
@@ -32,90 +34,65 @@ function VerifyEmailContent() {
   const [resendState, setResendState] = useState<'idle' | 'sending' | 'sent'>('idle');
 
   useEffect(() => {
-    if (!token) { setStatus('invalid'); return; }
+    let active = true;
+    if (expiredLink) return () => { active = false; };
 
-    const verify = async () => {
-      try {
-        const res  = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL}/auth/verify-email?token=${encodeURIComponent(token)}`
-        );
-        const data = await res.json();
-
-        if (res.ok && data.success) {
-          if (data.message?.toLowerCase().includes('already')) {
-            setStatus('already_verified');
-          } else {
-            setStatus('success');
-          }
-        } else if (data.code === 'TOKEN_EXPIRED') {
-          setStatus('expired');
-        } else {
-          setStatus('invalid');
-          setMessage(data.message || 'This verification link is invalid.');
-        }
-      } catch {
+    void (async () => {
+      const { data, error } = await getSupabaseClient().auth.getUser();
+      if (!active) return;
+      if (error) {
         setStatus('invalid');
-        setMessage('Something went wrong. Please try again.');
+        setMessage(error.message || 'This verification link is invalid.');
+      } else if (data.user?.email_confirmed_at) {
+        setStatus('success');
+      } else {
+        setStatus('invalid');
+        setMessage('This verification link is invalid or has expired.');
       }
-    };
+    })();
 
-    verify();
-  }, [token]);
+    return () => { active = false; };
+  }, [expiredLink]);
 
   const handleResend = async (e: React.FormEvent) => {
     e.preventDefault();
     setResendState('sending');
     try {
-      await fetch(`${process.env.NEXT_PUBLIC_API_URL}/auth/resend-verification`, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ email }),
-      });
+      const { error } = await getSupabaseClient().auth.resend({ type: 'signup', email });
+      if (error) throw error;
       setResendState('sent');
-    } catch {
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Unable to resend the confirmation email.');
       setResendState('idle');
     }
   };
 
   // ─── Redirect to login after success ────────────────────────────────────────
   useEffect(() => {
-    if (status === 'success') {
+    if (!expiredLink && status === 'success') {
       const t = setTimeout(() => router.replace('/login'), 3500);
       return () => clearTimeout(t);
     }
-  }, [status, router]);
+  }, [expiredLink, status, router]);
 
-  // ─── Shared card wrapper ────────────────────────────────────────────────────
-  const Card = ({ children }: { children: React.ReactNode }) => (
-    <div
-      className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-8"
-      style={{ fontFamily: "'Inter','Segoe UI',system-ui,sans-serif" }}
-    >
-      <div className="w-full max-w-[440px] bg-white rounded-2xl border border-slate-200 shadow-md px-10 py-10 text-center">
-        <div className="flex justify-center mb-5">
-          <img src={logoImage.src} alt="TechTics Logo" className="w-[52px] h-[52px] object-contain" />
-        </div>
-        {children}
-      </div>
-    </div>
-  );
+  const currentStatus: Status = expiredLink ? 'expired' : status;
 
   // ─── Loading ─────────────────────────────────────────────────────────────────
-  if (status === 'loading') {
+  if (currentStatus === 'loading') {
     return (
-      <Card>
+      <VerificationCard>
         <div className="flex justify-center mb-4">
           <span className="w-10 h-10 rounded-full border-4 border-blue-100 border-t-blue-600 animate-spin inline-block" />
         </div>
         <p className="text-slate-500 text-sm">Verifying your email…</p>
-      </Card>
+      </VerificationCard>
     );
   }
 
   // ─── Success ──────────────────────────────────────────────────────────────────
-  if (status === 'success') {
+  if (currentStatus === 'success') {
     return (
-      <Card>
+      <VerificationCard>
         <div className="flex justify-center mb-4">
           <span className="w-14 h-14 rounded-full bg-green-50 border-2 border-green-200 flex items-center justify-center text-green-500 text-2xl">
             ✓
@@ -131,35 +108,35 @@ function VerifyEmailContent() {
         >
           Go to Login
         </Link>
-      </Card>
+      </VerificationCard>
     );
   }
 
   // ─── Already verified ─────────────────────────────────────────────────────────
-  if (status === 'already_verified') {
+  if (currentStatus === 'already_verified') {
     return (
-      <Card>
+      <VerificationCard>
         <div className="flex justify-center mb-4">
           <span className="w-14 h-14 rounded-full bg-blue-50 border-2 border-blue-200 flex items-center justify-center text-blue-500 text-2xl">
             ✓
           </span>
         </div>
         <h1 className="text-[22px] font-bold text-slate-900 mb-2">Already verified</h1>
-        <p className="text-slate-500 text-sm mb-6">Your email is already confirmed — you're good to go.</p>
+        <p className="text-slate-500 text-sm mb-6">Your email is already confirmed — you&apos;re good to go.</p>
         <Link
           href="/login"
           className="inline-block w-full py-2.5 rounded-lg bg-[#0066cc] hover:bg-[#0052a3] text-white text-sm font-semibold transition-colors"
         >
           Go to Login
         </Link>
-      </Card>
+      </VerificationCard>
     );
   }
 
   // ─── Expired token ────────────────────────────────────────────────────────────
-  if (status === 'expired') {
+  if (currentStatus === 'expired') {
     return (
-      <Card>
+      <VerificationCard>
         <div className="flex justify-center mb-4">
           <span className="w-14 h-14 rounded-full bg-amber-50 border-2 border-amber-200 flex items-center justify-center text-amber-500 text-2xl">
             ⏱
@@ -197,13 +174,13 @@ function VerifyEmailContent() {
             </button>
           </form>
         )}
-      </Card>
+      </VerificationCard>
     );
   }
 
   // ─── Invalid token ────────────────────────────────────────────────────────────
   return (
-    <Card>
+    <VerificationCard>
       <div className="flex justify-center mb-4">
         <span className="w-14 h-14 rounded-full bg-red-50 border-2 border-red-200 flex items-center justify-center text-red-500 text-2xl">
           ✕
@@ -219,6 +196,22 @@ function VerifyEmailContent() {
       >
         Back to Login
       </Link>
-    </Card>
+    </VerificationCard>
+  );
+}
+
+function VerificationCard({ children }: { children: React.ReactNode }) {
+  return (
+    <div
+      className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-8"
+      style={{ fontFamily: "'Inter','Segoe UI',system-ui,sans-serif" }}
+    >
+      <div className="w-full max-w-[440px] bg-white rounded-2xl border border-slate-200 shadow-md px-10 py-10 text-center">
+        <div className="flex justify-center mb-5">
+          <img src={logoImage.src} alt="TechTics Logo" className="w-[52px] h-[52px] object-contain" />
+        </div>
+        {children}
+      </div>
+    </div>
   );
 }

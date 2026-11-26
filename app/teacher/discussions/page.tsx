@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '../../components/AuthProvider';
 import Sidebar from '../../components/Sidebar';
 import { api } from '../../../lib/api';
-import { getSocket, joinThread, leaveThread, disconnectSocket } from '../../../lib/socket';
+import { subscribeToDiscussionChanges } from '../../../lib/realtime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -740,7 +740,6 @@ export default function TeacherDiscussionPage() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [teacherCourses, setTeacherCourses] = useState<{ id: string; title: string }[]>([]);
 
-  const joinedThreadRef = useRef<string | null>(null);
   const messagesEndRef  = useRef<HTMLDivElement>(null);
 
   // ── Auth guard + data fetch ──
@@ -767,52 +766,18 @@ export default function TeacherDiscussionPage() {
     })();
   }, [user, authLoading, router]);
 
-  // ── Socket setup ──
+  // ── Supabase realtime updates ──
   useEffect(() => {
     if (!user) return;
-    const socket = getSocket();
-    socket.connect();
-
-    socket.on('new_reply', ({ threadId, reply, statusChange }: { threadId: string; reply: Reply; statusChange?: { isAnswered: boolean; status: ThreadStatus } | null }) => {
-      if (!reply?.id || !reply?.author) return;
-
-      setDiscussionData(prev => {
-        if (!prev) return prev;
-        const thread = prev.threads.find(t => t.id === threadId);
-        if (!thread) return prev;
-        if (thread.replies.some(r => r.id === reply.id)) return prev;
-        return {
-          ...prev,
-          threads: prev.threads.map(t => t.id === threadId
-            ? {
-                ...t,
-                replies: [...t.replies, reply],
-                replyCount: t.replyCount + 1,
-                ...(statusChange ? { isAnswered: statusChange.isAnswered, status: statusChange.status } : {}),
-              }
-            : t),
-        };
+    return subscribeToDiscussionChanges(() => {
+      void api.getDiscussions('').then((response) => {
+        const data = (response.data as any)?.data ?? response.data ?? null;
+        setDiscussionData(data);
+      }).catch((error: unknown) => {
+        setError(error instanceof Error ? error.message : 'Unable to refresh discussions.');
       });
     });
-
-    return () => {
-      socket.off('new_reply');
-      disconnectSocket();
-    };
   }, [user]);
-
-  // ── Join/leave thread rooms ──
-  useEffect(() => {
-    if (joinedThreadRef.current) {
-      leaveThread(joinedThreadRef.current);
-    }
-    if (selectedThreadId) {
-      joinThread(selectedThreadId);
-      joinedThreadRef.current = selectedThreadId;
-    } else {
-      joinedThreadRef.current = null;
-    }
-  }, [selectedThreadId]);
 
   // ── Auto-scroll ──
   useEffect(() => {
@@ -917,18 +882,7 @@ export default function TeacherDiscussionPage() {
     setPinning(true);
     const nextPinned = !selectedThread.isPinned;
     try {
-      const token = localStorage.getItem('token');
-      const BASE  = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:2001/api';
-      const res = await fetch(`${BASE}/discussions/${selectedThread.id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ isPinned: nextPinned }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.message || 'Failed to update pin status');
+      await api.setDiscussionPinned(selectedThread.id, nextPinned);
 
       setDiscussionData(prev => prev ? {
         ...prev,
@@ -982,19 +936,7 @@ export default function TeacherDiscussionPage() {
   const handleReply = async (content: string, file?: File | null) => {
     if (!selectedThread) return;
     try {
-      const formData = new FormData();
-      if (content) formData.append('content', content);
-      if (file)    formData.append('attachment', file);
-
-      const token = localStorage.getItem('token');
-      const BASE  = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:2001/api';
-      const res   = await fetch(`${BASE}/discussions/${selectedThread.id}/replies`, {
-        method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: formData,
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.message || 'Failed to post reply');
+      await api.addDiscussionReply(selectedThread.id, content, file ?? undefined);
 
       // First staff reply auto-marks the thread answered — reflect that locally too,
       // socket event will also confirm it for everyone in the room.

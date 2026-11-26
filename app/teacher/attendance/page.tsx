@@ -328,7 +328,7 @@ export default function TeacherAttendancePage() {
   const [showSummary, setShowSummary]   = useState(false);
   const [savingId, setSavingId]         = useState<string | null>(null);
   const [bulkSaving, setBulkSaving]     = useState(false);
-  const [toast, setToast]               = useState<string | null>(null);
+  const [toast, setToast]               = useState<{ message: string; error?: boolean } | null>(null);
 
   // ── Fetch courses function ─────────────────────────────────────────────────
   const fetchCourses = useCallback(async (): Promise<Course[]> => {
@@ -369,7 +369,7 @@ export default function TeacherAttendancePage() {
           rec.userId        ??   // alternate
           rec.user?.id;          // nested alternate
         if (sid) {
-          byStudent[sid] = { id: rec.id, status: rec.status };
+          if (!byStudent[sid]) byStudent[sid] = { id: rec.id, status: rec.status };
         }
       }
 
@@ -442,10 +442,6 @@ export default function TeacherAttendancePage() {
   const markStatus = async (row: StudentRow, status: ApiStatus) => {
     setSavingId(row.id);
 
-    const currentAttId = row.attendanceId ??
-      students.find(s => s.id === row.id)?.attendanceId ??
-      null;
-
     // Optimistic update
     const prevStudents = students;
     const newStudents = students.map(s => s.id === row.id ? { ...s, status } : s);
@@ -454,67 +450,31 @@ export default function TeacherAttendancePage() {
     }
 
     try {
-      if (currentAttId) {
-        // ── Update existing ──────────────────────────────────────────────
-        await api.updateAttendance(currentAttId, { status });
-      } else {
-        // ── Create new ───────────────────────────────────────────────────
-        try {
-          const res: any = await api.teacher.markAttendance({
-            courseId,
-            userId: row.id,
-            date,
-            status,
-          });
-
-          // Extract new attendance ID
-          const newId =
-            res?.data?.id ??
-            res?.data?.attendance?.id ??
-            res?.data?.data?.id ??
-            null;
-
-          if (newId) {
-            const updatedStudents = newStudents.map(s =>
-              s.id === row.id ? { ...s, attendanceId: newId } : s
-            );
-            if (attendanceData) {
-              cache.set(attendanceCacheKey!, { ...attendanceData, students: updatedStudents }, TTL.ATTENDANCE);
-            }
-          } else {
-            // Refresh to get IDs
-            await refreshAttendance();
-          }
-        } catch (postErr: any) {
-          // Handle 422 - record already exists
-          if (postErr.message?.includes('422') || postErr.message?.includes('already') || postErr.message?.includes('duplicate')) {
-            const freshRes = await api.teacher.getAttendance(`?courseId=${courseId}&date=${date}`);
-            const freshAtt = extractArray((freshRes as any).data, 'attendance', 'records', 'data');
-            const existing = freshAtt.find((r: any) => {
-              const sid = r.student?.id ?? r.studentId ?? r.userId ?? r.user?.id;
-              return sid === row.id;
-            });
-            if (existing?.id) {
-              await api.updateAttendance(existing.id, { status });
-              const updatedStudents = newStudents.map(s =>
-                s.id === row.id ? { ...s, attendanceId: existing.id } : s
-              );
-              if (attendanceData) {
-                cache.set(attendanceCacheKey!, { ...attendanceData, students: updatedStudents }, TTL.ATTENDANCE);
-              }
-              return;
-            }
-          }
-          throw postErr;
-        }
+      const res: any = await api.teacher.markAttendance({
+        courseId,
+        userId: row.id,
+        date,
+        status,
+      });
+      if (res?.data?.success !== true || !res?.data?.data?.attendance?.id) {
+        throw new Error('The server did not confirm the attendance record');
       }
+      const attendanceId = res.data.data.attendance.id;
+      const updatedStudents = newStudents.map(s =>
+        s.id === row.id ? { ...s, attendanceId } : s
+      );
+      if (attendanceData) {
+        cache.set(attendanceCacheKey!, { ...attendanceData, students: updatedStudents }, TTL.ATTENDANCE);
+      }
+      await refreshAttendance();
+      setToast({ message: `${row.name} marked ${STATUS_CONFIG[status].label}` });
     } catch (e: any) {
       console.error('Mark status error:', e);
       // Revert optimistic update
       if (attendanceData) {
         cache.set(attendanceCacheKey!, { ...attendanceData, students: prevStudents }, TTL.ATTENDANCE);
       }
-      setToast(`Error: ${e.message || 'Failed to save attendance'}`);
+      setToast({ message: e.message || 'Failed to save attendance', error: true });
     } finally {
       setSavingId(null);
     }
@@ -526,7 +486,7 @@ export default function TeacherAttendancePage() {
     setBulkSaving(true);
 
     try {
-      await api.teacher.markBulkAttendance({
+      const res: any = await api.teacher.markBulkAttendance({
         courseId,
         date,
         records: students.map(s => ({
@@ -534,12 +494,16 @@ export default function TeacherAttendancePage() {
           status: 'present' as const,
         })),
       });
+      const result = res?.data?.data;
+      if (res?.data?.success !== true || result?.saved !== students.length || result?.total !== students.length) {
+        throw new Error(`The server confirmed ${result?.saved ?? 0} of ${students.length} attendance records`);
+      }
 
       await refreshAttendance();
-      setToast('All students marked present');
+      setToast({ message: `All ${students.length} students marked present` });
     } catch (e: any) {
       console.error('Bulk mark error:', e);
-      setToast(`Error: ${e.message || 'Failed to mark all present'}`);
+      setToast({ message: e.message || 'Failed to mark all present', error: true });
     } finally {
       setBulkSaving(false);
     }
@@ -586,8 +550,8 @@ export default function TeacherAttendancePage() {
         {/* Toast */}
         {toast && (
           <div className="fixed top-6 right-6 z-[60] px-4 py-3 rounded-lg bg-slate-900 text-white text-sm font-semibold shadow-xl flex items-center gap-2">
-            <i className="fa-solid fa-circle-check text-emerald-400" />
-            {toast}
+            <i className={`fa-solid ${toast.error ? 'fa-circle-exclamation text-red-400' : 'fa-circle-check text-emerald-400'}`} />
+            {toast.message}
           </div>
         )}
 

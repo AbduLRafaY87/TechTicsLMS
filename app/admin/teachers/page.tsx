@@ -33,9 +33,7 @@ import {
 
 function resolveAvatarUrl(avatar?: string | null): string | undefined {
   if (!avatar) return undefined;
-  if (avatar.startsWith("http://") || avatar.startsWith("https://")) return avatar;
-  const base = process.env.NEXT_PUBLIC_API_URL?.replace("/api", "") ?? "";
-  return `${base}${avatar}`;
+  return avatar;
 }
 
 function formatDate(dateStr: string): string {

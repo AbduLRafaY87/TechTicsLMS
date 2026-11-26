@@ -21,7 +21,7 @@ interface Course {
   createdAt: string;
   updatedAt?: string;
   teacher?: { id: string; name: string; email: string; avatar?: string };
-  _count: { enrollments: number; modules: number };
+  _count?: { enrollments: number; modules: number };
 }
 
 interface Pagination {
@@ -376,7 +376,11 @@ interface Student {
   enrolledAt?: string;
 }
 
-function StudentsPanel({ course, onClose }: { course: Course; onClose: () => void }) {
+function StudentsPanel({ course, onClose, onStudentRemoved }: {
+  course: Course;
+  onClose: () => void;
+  onStudentRemoved: () => void;
+}) {
   const [students, setStudents] = useState<Student[]>([]);
   const [loading, setLoading]   = useState(true);
   const [error, setError]       = useState<string | null>(null);
@@ -398,10 +402,14 @@ function StudentsPanel({ course, onClose }: { course: Course; onClose: () => voi
 
   const handleRemove = async (userId: string) => {
     setRemoving(userId);
+    setError(null);
     try {
       await api.teacher.removeStudentFromCourse(course.id, userId);
       setStudents(prev => prev.filter(s => s.id !== userId));
-    } catch { /* silently fail */ } finally {
+      onStudentRemoved();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to remove student from course');
+    } finally {
       setRemoving(null);
     }
   };
@@ -519,8 +527,8 @@ function CourseCard({ course, onEdit, onDelete, onViewStudents, onTogglePublish,
           )}
         </div>
         <div className="text-xs text-slate-400 mt-1 flex items-center gap-3 flex-wrap">
-          <span>{course._count.enrollments} students</span>
-          <span>{course._count.modules} modules</span>
+          <span>{course._count?.enrollments ?? 0} students</span>
+          <span>{course._count?.modules ?? 0} modules</span>
           <button
             onClick={() => onTogglePublish(course)}
             disabled={isToggling}
@@ -768,7 +776,11 @@ export default function TeacherCoursesPage() {
             onConfirm={handleDelete} onClose={() => setDeleteTarget(null)} />
         )}
         {studentsTarget && (
-          <StudentsPanel course={studentsTarget} onClose={() => setStudentsTarget(null)} />
+          <StudentsPanel
+            course={studentsTarget}
+            onClose={() => setStudentsTarget(null)}
+            onStudentRemoved={() => { void refresh(); }}
+          />
         )}
 
         <main className="flex-1 min-w-0 flex flex-col overflow-hidden">

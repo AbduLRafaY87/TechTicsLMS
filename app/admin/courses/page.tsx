@@ -547,7 +547,7 @@ export default function AdminCoursesPage() {
     setLoading(true);
     setError("");
     try {
-      const res = await api.getCourses("?limit=200");
+      const res = await api.admin.getCourses("?limit=200");
       const raw: any = res.data;
       const list: AdminCourse[] = Array.isArray(raw)
         ? raw

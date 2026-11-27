@@ -85,7 +85,7 @@ interface CachedCourseData {
 
 // ─── Cache key ────────────────────────────────────────────────────────────────
 
-const getCourseDetailCacheKey = (courseId: string) => `course:detail:${courseId}`;
+const getCourseDetailCacheKey = (courseId: string) => `course:detail:v2:${courseId}`;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -877,7 +877,7 @@ export default function TeacherCourseManagePage() {
     const modsData: Module[] = (Array.isArray(rawModules) ? rawModules : []).map((m: any) => {
       const lessons: CurriculumItem[] = (Array.isArray(m.lessons) ? m.lessons : []).map((l: any, li: number) => ({
         id: l.id, type: 'lesson' as ItemType, title: l.title ?? '', order: l.order ?? li,
-        description: l.description, videoUrl: l.videoUrl, duration: l.duration, isFree: l.isFree,
+        description: l.content, videoUrl: l.videoUrl, duration: l.duration, isFree: l.isFree,
       }));
       const quizzes: CurriculumItem[] = (Array.isArray(m.quizzes) ? m.quizzes : []).map((q: any, qi: number) => ({
         id: q.id, type: 'quiz' as ItemType, title: q.title ?? '', order: q.order ?? (lessons.length + qi),
@@ -932,14 +932,14 @@ export default function TeacherCourseManagePage() {
     setSaving(true);
     try {
       if (modal.type === 'section-add') {
-        const res = await api.teacher.createModule(courseId, { title: f.title, order: modules.length + 1 });
+        const res = await api.teacher.createModule(courseId, { title: f.title, description: f.description || undefined, order: modules.length + 1 });
         const mod: any = unwrap(res, 'module') ?? unwrap(res);
         const updated = [...modules, { ...mod, items: [] }];
         setModules(updated);
         cache.set(cacheKey!, { course: course!, modules: updated }, TTL.COURSES);
         showToast('Section created!', true);
       } else if (modal.type === 'section-edit') {
-        await api.teacher.updateModule(modal.module.id, { title: f.title });
+        await api.teacher.updateModule(modal.module.id, { title: f.title, description: f.description || undefined });
         const updated = modules.map(m => m.id === modal.module.id ? { ...m, title: f.title, description: f.description } : m);
         setModules(updated);
         cache.set(cacheKey!, { course: course!, modules: updated }, TTL.COURSES);
@@ -956,21 +956,22 @@ export default function TeacherCourseManagePage() {
     if (modal.type !== 'lesson-add' && modal.type !== 'lesson-edit') return;
     const { moduleId } = modal;
     setSaving(true);
-    const payload = { title: f.title, description: f.description || undefined, videoUrl: f.videoUrl || undefined, duration: f.duration ? parseInt(f.duration) : undefined, isFree: f.isFree };
+    const payload = { title: f.title, content: f.description || undefined, videoUrl: f.videoUrl || undefined, duration: f.duration ? parseInt(f.duration) : undefined, isFree: f.isFree };
+    const curriculumFields = { title: f.title, description: f.description || undefined, videoUrl: f.videoUrl || undefined, duration: f.duration ? parseInt(f.duration) : undefined, isFree: f.isFree };
     try {
       if (modal.type === 'lesson-add') {
         const mod = modules.find(m => m.id === moduleId);
         const order = (mod?.items.length ?? 0);
         const res = await api.teacher.createLesson(moduleId, { ...payload, order });
         const lesson: any = unwrap(res, 'lesson') ?? unwrap(res);
-        const newItem: CurriculumItem = { id: lesson.id, type: 'lesson', order, ...payload };
+        const newItem: CurriculumItem = { id: lesson.id, type: 'lesson', order, ...curriculumFields };
         const updated = modules.map(m => m.id === moduleId ? { ...m, items: [...m.items, newItem] } : m);
         setModules(updated);
         cache.set(cacheKey!, { course: course!, modules: updated }, TTL.COURSES);
         showToast('Lesson added!', true);
       } else if (modal.type === 'lesson-edit') {
         await api.teacher.updateLesson(modal.item.id, payload);
-        const updated = modules.map(m => m.id === moduleId ? { ...m, items: m.items.map(i => i.id === modal.item.id ? { ...i, ...payload, title: f.title } : i) } : m);
+        const updated = modules.map(m => m.id === moduleId ? { ...m, items: m.items.map(i => i.id === modal.item.id ? { ...i, ...curriculumFields } : i) } : m);
         setModules(updated);
         cache.set(cacheKey!, { course: course!, modules: updated }, TTL.COURSES);
         showToast('Lesson updated!', true);

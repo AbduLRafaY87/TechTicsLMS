@@ -7,6 +7,7 @@ import Sidebar from '../components/Sidebar';
 import { api } from '../../lib/api';
 import { cache, TTL } from '../../lib/cache';
 import { CACHE_KEYS, invalidateCourseData } from '../../lib/cachedApi';
+import { subscribeToEnrollmentChanges, subscribeToEnrollmentRequestChanges } from '../../lib/realtime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -22,7 +23,7 @@ interface Course {
   teacherId: string;
   createdAt: string;
   teacher: { id: string; name: string; email: string; avatar?: string };
-  _count: { enrollments: number; modules: number };
+  _count?: { enrollments?: number; modules?: number };
   enrollStatus: EnrollStatus;
 }
 
@@ -39,7 +40,6 @@ interface CoursesPayload {
   enrolledIds: string[];
   pendingIds: string[];
   rejectedIds: string[];
-  approvedIds: string[];
 }
 
 // ─── Cache helpers ────────────────────────────────────────────────────────────
@@ -59,22 +59,11 @@ function unpackCourses(res: any): [Course[], Pagination | null] {
   return [[], null];
 }
 
-function unpackEnrollments(meRes: any): string[] {
-  const body = meRes?.data;
-  const enrollments =
-    body?.data?.user?.enrollments ??
-    body?.user?.enrollments ??
-    body?.enrollments ?? [];
-  return enrollments.map((e: any) => e.course?.id ?? e.courseId).filter(Boolean);
-}
-
-// Replace unpackEnrollmentRequests in page.tsx with this:
-
-function unpackEnrollmentRequests(reqRes: any): { pendingIds: string[]; rejectedIds: string[]; approvedIds: string[] } {
-  if (!reqRes) return { pendingIds: [], rejectedIds: [], approvedIds: [] };
+function unpackEnrollmentRequests(reqRes: any): { pendingIds: string[]; rejectedIds: string[] } {
+  if (!reqRes) return { pendingIds: [], rejectedIds: [] };
 
   const body = reqRes?.data;
-  if (!body) return { pendingIds: [], rejectedIds: [], approvedIds: [] };
+  if (!body) return { pendingIds: [], rejectedIds: [] };
 
   // Backend returns: { success: true, data: { requests: [...] } }
   // So reqRes = { data: { success, data: { requests: [...] } } }
@@ -94,8 +83,6 @@ function unpackEnrollmentRequests(reqRes: any): { pendingIds: string[]; rejected
 
   const pendingIds: string[]  = [];
   const rejectedIds: string[] = [];
-  const approvedIds: string[] = [];
-
   for (const r of list) {
     if (!r) continue;
     const courseId = r.courseId ?? r.course_id ?? r.course?.id;
@@ -103,10 +90,9 @@ function unpackEnrollmentRequests(reqRes: any): { pendingIds: string[]; rejected
     
     if (r.status === 'PENDING')  pendingIds.push(courseId);
     if (r.status === 'REJECTED') rejectedIds.push(courseId);
-    if (r.status === 'APPROVED') approvedIds.push(courseId);
   }
 
-  return { pendingIds, rejectedIds, approvedIds };
+  return { pendingIds, rejectedIds };
 }
 
 function mergeEnrollStatus(
@@ -114,17 +100,14 @@ function mergeEnrollStatus(
   enrolledIds: string[],
   pendingIds: string[],
   rejectedIds: string[],
-  approvedIds: string[],
 ): Course[] {
   const enrolled = new Set(enrolledIds);
   const pending  = new Set(pendingIds);
   const rejected = new Set(rejectedIds);
-  const approved = new Set(approvedIds);
   return courses.map(c => ({
     ...c,
     enrollStatus:
       enrolled.has(c.id) ? 'enrolled' :
-      approved.has(c.id) ? 'enrolled' :
       pending.has(c.id)  ? 'pending'  :
       rejected.has(c.id) ? 'rejected' : 'none',
   }));
@@ -262,7 +245,7 @@ function CourseCard({
 
         <div className="absolute top-3 right-3">
           <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-black/50 text-white backdrop-blur-sm">
-            {course._count?.modules ?? 0} modules
+            {course._count?.modules ?? '—'} modules
           </span>
         </div>
       </div>
@@ -294,7 +277,7 @@ function CourseCard({
         <div className="flex items-center justify-between mt-auto pt-3 border-t border-slate-100">
           <span className="text-slate-400 text-[11px] flex items-center gap-1">
             <i className="fa-solid fa-users text-[10px]" />
-            {course._count?.enrollments ?? 0} enrolled
+            {course._count?.enrollments ?? '—'} enrolled
           </span>
 
           <div className="flex items-center gap-2">
@@ -436,7 +419,7 @@ export default function CoursesPage() {
     const cached = cache.get<CoursesPayload>(key);
 
     if (cached) {
-      setCourses(mergeEnrollStatus(cached.courses, cached.enrolledIds, cached.pendingIds, cached.rejectedIds, cached.approvedIds ?? []));
+      setCourses(mergeEnrollStatus(cached.courses, cached.enrolledIds, cached.pendingIds, cached.rejectedIds));
       setPagination(cached.pagination);
       setLoading(false);
       if (!cache.isStale(key)) return;
@@ -453,21 +436,24 @@ export default function CoursesPage() {
       params.set('limit', '12');
       if (srch) params.set('search', srch);
 
-      const [meRes, coursesRes, requestsRes] = await Promise.all([
-        cache.fetch(CACHE_KEYS.profile(userId), () => api.me(), TTL.PROFILE),
+      const [enrolledIds, coursesRes, requestsRes] = await Promise.all([
+        cache.fetch(
+          CACHE_KEYS.enrollments(userId),
+          () => api.getMyEnrollmentCourseIds().then(result => result.data),
+          TTL.PROFILE,
+        ),
         api.getCourses(`?${params.toString()}`),
         cache.fetch(CACHE_KEYS.enrollmentRequests(userId), () => api.getMyEnrollmentRequests(), TTL.SHORT),
       ]);
 
-      const enrolledIds = unpackEnrollments(meRes);
-      const { pendingIds, rejectedIds, approvedIds } = unpackEnrollmentRequests(requestsRes);
+      const { pendingIds, rejectedIds } = unpackEnrollmentRequests(requestsRes);
 
       const [rawCourses, pag] = unpackCourses(coursesRes);
-      const mergedCourses = mergeEnrollStatus(rawCourses, enrolledIds, pendingIds, rejectedIds, approvedIds);
+      const mergedCourses = mergeEnrollStatus(rawCourses, enrolledIds, pendingIds, rejectedIds);
 
       const payload: CoursesPayload = {
         courses: rawCourses, pagination: pag,
-        enrolledIds, pendingIds, rejectedIds, approvedIds,
+        enrolledIds, pendingIds, rejectedIds,
       };
       cache.set(key, payload, TTL.COURSES);
 
@@ -494,10 +480,30 @@ export default function CoursesPage() {
     if (!user) return;
     const onFocus = () => {
       const key = coursesPageKey(user.id, pageRef.current, searchRef.current);
-      if (cache.isStale(key)) fetchCourses(user.id, pageRef.current, searchRef.current, true);
+      if (
+        cache.isStale(key) ||
+        cache.isStale(CACHE_KEYS.enrollments(user.id)) ||
+        cache.isStale(CACHE_KEYS.enrollmentRequests(user.id))
+      ) {
+        fetchCourses(user.id, pageRef.current, searchRef.current, true);
+      }
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
+  }, [user, fetchCourses]);
+
+  useEffect(() => {
+    if (!user?.id || user.role !== 'STUDENT') return;
+    const refreshEnrollmentData = () => {
+      invalidateCourseData(user.id);
+      void fetchCourses(user.id, pageRef.current, searchRef.current, true);
+    };
+    const unsubscribeEnrollments = subscribeToEnrollmentChanges(refreshEnrollmentData);
+    const unsubscribeRequests = subscribeToEnrollmentRequestChanges(refreshEnrollmentData);
+    return () => {
+      unsubscribeEnrollments();
+      unsubscribeRequests();
+    };
   }, [user, fetchCourses]);
 
   const showToast = useCallback((msg: string, ok: boolean) => {
@@ -514,10 +520,17 @@ export default function CoursesPage() {
     setCourses(prev => prev.map(c => c.id === courseId ? { ...c, enrollStatus: 'pending' } : c));
 
     try {
-      await api.enrollCourse(courseId);
+      const result = await api.enrollCourse(courseId);
+      const enrollmentResult = result.data.data;
+      const alreadyEnrolled = enrollmentResult.alreadyEnrolled === true;
       invalidateCourseData(user.id);
       await fetchCourses(user.id, page, debouncedSearch);
-      showToast('Enrollment request sent! Awaiting admin approval.', true);
+      showToast(
+        alreadyEnrolled
+          ? 'You are already enrolled in this course.'
+          : "Enrollment request sent! Awaiting your course teacher's approval.",
+        true,
+      );
     } catch (err: any) {
       const msg: string = err?.message ?? '';
 
@@ -557,7 +570,7 @@ export default function CoursesPage() {
       c.id === courseId ? {
         ...c,
         enrollStatus: 'none',
-        _count: {
+        _count: c._count?.enrollments == null ? c._count : {
           ...c._count,
           enrollments: prevStatus === 'enrolled'
             ? Math.max(0, c._count.enrollments - 1)

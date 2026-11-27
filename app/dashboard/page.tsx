@@ -20,6 +20,7 @@ import Sidebar from '../components/Sidebar';
 import { useCache } from '../../lib/useCache';
 import { cachedApi, CACHE_KEYS } from '../../lib/cachedApi';
 import { TTL } from '../../lib/cache';
+import { subscribeToEnrollmentChanges } from '../../lib/realtime';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -223,11 +224,17 @@ export default function DashboardPage() {
     loading: dashLoading,
     revalidating: dashRevalidating,
     error: dashError,
+    refresh: refreshDashboard,
   } = useCache<StudentDashboardData>(
     isStudent ? CACHE_KEYS.dashboard(userId!) : null,
     cachedApi.dashboard,
     TTL.DASHBOARD,
   );
+
+  useEffect(() => {
+    if (!isStudent || !userId) return;
+    return subscribeToEnrollmentChanges(() => { void refreshDashboard(); });
+  }, [isStudent, userId, refreshDashboard]);
 
   // ── Auth / role guards ────────────────────────────────────────────────────
   if (!mounted) return null;

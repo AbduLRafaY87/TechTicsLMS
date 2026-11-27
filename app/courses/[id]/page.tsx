@@ -7,6 +7,7 @@ import Sidebar from '../../components/Sidebar';
 import { api } from '../../../lib/api';
 import { cache, TTL } from '../../../lib/cache';
 import { CACHE_KEYS, invalidateCourseData, invalidateProgress } from '../../../lib/cachedApi';
+import { subscribeToEnrollmentChanges, subscribeToEnrollmentRequestChanges } from '../../../lib/realtime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -525,8 +526,9 @@ function Toast({ msg, ok, onDone }: { msg: string; ok: boolean; onDone: () => vo
 // ─── Enroll Gate ──────────────────────────────────────────────────────────────
 
 type EnrollStatus = 'enrolled' | 'pending' | 'rejected' | 'none';
+type EnrollmentRequestStatus = Exclude<EnrollStatus, 'enrolled'>;
 
-function getEnrollmentRequestStatus(raw: unknown, courseId: string): EnrollStatus {
+function getEnrollmentRequestStatus(raw: unknown, courseId: string): EnrollmentRequestStatus {
   const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null;
   const response = isRecord(raw) ? raw : {};
@@ -543,7 +545,6 @@ function getEnrollmentRequestStatus(raw: unknown, courseId: string): EnrollStatu
     return String(item.courseId ?? course.id ?? '') === String(courseId);
   });
   if (!isRecord(request)) return 'none';
-  if (request.status === 'APPROVED') return 'enrolled';
   if (request?.status === 'PENDING') return 'pending';
   if (request?.status === 'REJECTED') return 'rejected';
   return 'none';
@@ -703,22 +704,6 @@ function attachCourseItems(
   last.items = [...last.items, ...courseQuizzes, ...courseAssignments].sort((a, b) => a.order - b.order);
   result[result.length - 1] = last;
   return result;
-}
-
-function isEnrolledInCourse(enrollments: any[], courseId: string): boolean {
-  if (!Array.isArray(enrollments) || !courseId) return false;
-  const id = String(courseId);
-  return enrollments.some((e: any) => {
-    // Check every plausible field that could hold the course ID
-    // Deliberately exclude e?.id (that's the enrollment record ID, not the course ID)
-    const candidates = [
-      e?.course?.id,
-      e?.courseId,
-      e?.course_id,
-      e?.course?.courseId,
-    ];
-    return candidates.some(c => c !== undefined && c !== null && String(c) === id);
-  });
 }
 
 // Also detect enrollment from the raw course API response itself
@@ -1553,9 +1538,10 @@ export default function StudentCoursePage() {
       setCourse(cachedCourse);
       const enrolledFromCourse = isCourseEnrolledFromRaw(cachedCourse, user!.id);
       const enrolledFromCache  = cachedEnroll ? cachedEnroll.map(String).includes(String(courseId)) : false;
+      const requestStatus = getEnrollmentRequestStatus(cachedRequests, courseId);
       const enrolled = enrolledFromCourse || enrolledFromCache;
       setIsEnrolled(enrolled);
-      setEnrollStatus(enrolled ? 'enrolled' : getEnrollmentRequestStatus(cachedRequests, courseId));
+      setEnrollStatus(enrolled ? 'enrolled' : requestStatus);
       if (cachedProgress) setProgress(new Set(cachedProgress));
 
       const builtModules = attachCourseItems(
@@ -1586,9 +1572,9 @@ export default function StudentCoursePage() {
     try {
       const needsEnrollFetch = !cachedEnroll || cache.isStale(eKey);
       const needsRequestsFetch = !cachedRequests || cache.isStale(rKey);
-      const [courseRes, meRes, requestsRes] = await Promise.all([
+      const [courseRes, enrollmentsRes, requestsRes] = await Promise.all([
         api.getCourseById(courseId),
-        needsEnrollFetch ? api.me() : Promise.resolve(null),
+        needsEnrollFetch ? api.getMyEnrollmentCourseIds() : Promise.resolve(null),
         needsRequestsFetch
           ? cache.fetch(rKey, () => api.getMyEnrollmentRequests(), TTL.SHORT)
           : Promise.resolve(cachedRequests),
@@ -1607,37 +1593,26 @@ export default function StudentCoursePage() {
 
       let enrolled = false;
 
-      // ── First: check if the course data itself says we're enrolled ──
-      // courseData.enrollments is [{user:{id,name,avatar}}] from getCourseById
+      // Some course responses include the student's enrollment relation.
       if (isCourseEnrolledFromRaw(courseData, user!.id)) {
         enrolled = true;
       }
 
-      if (meRes) {
-        const meData = (meRes as any).data;
-        const enrollments: any[] =
-          meData?.user?.enrollments ??
-          meData?.data?.user?.enrollments ??
-          meData?.enrollments ?? [];
-        // Extract course IDs robustly — try every plausible field
-        const ids = enrollments
-          .map((e: any) =>
-            e?.course?.id ?? e?.courseId ?? e?.course_id ?? e?.course?.courseId
-          )
-          .filter((v: any) => v !== undefined && v !== null)
-          .map(String);
+      if (enrollmentsRes) {
+        const ids = enrollmentsRes.data;
         cache.set(eKey, ids, TTL.PROFILE);
-        if (!enrolled) enrolled = isEnrolledInCourse(enrollments, courseId);
+        if (!enrolled) enrolled = ids.includes(String(courseId));
       } else if (cachedEnroll) {
         if (!enrolled) enrolled = cachedEnroll.map(String).includes(String(courseId));
       }
+      const requestStatus = getEnrollmentRequestStatus(requestsRes, courseId);
       setIsEnrolled(enrolled);
 
       // Check request status if not directly enrolled
       if (enrolled) {
         setEnrollStatus('enrolled');
       } else {
-        setEnrollStatus(getEnrollmentRequestStatus(requestsRes, courseId));
+        setEnrollStatus(requestStatus);
       }
 
       if (opts.setActive && builtModules.length && !activeItem) {
@@ -1680,17 +1655,59 @@ export default function StudentCoursePage() {
     fetchData({ setActive: true });
   }, [authLoading, user, router, fetchData]);
 
+  useEffect(() => {
+    if (!user?.id || !courseId) return;
+    const refreshEnrollmentData = () => {
+      invalidateCourseData(user.id);
+      void fetchData({ background: true });
+    };
+    const unsubscribeEnrollments = subscribeToEnrollmentChanges(refreshEnrollmentData);
+    const unsubscribeRequests = subscribeToEnrollmentRequestChanges(refreshEnrollmentData);
+    return () => {
+      unsubscribeEnrollments();
+      unsubscribeRequests();
+    };
+  }, [courseId, user?.id, fetchData]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const onFocus = () => {
+      if (
+        cache.isStale(enrollmentsCacheKey(user.id)) ||
+        cache.isStale(CACHE_KEYS.enrollmentRequests(user.id))
+      ) {
+        void fetchData({ background: true });
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [user?.id, fetchData]);
+
   // ── Enroll ─────────────────────────────────────────────────────────────────
 
   const handleEnroll = async () => {
     if (!user) return;
     setEnrolling(true);
     try {
-      await api.enrollCourse(courseId);
-      setEnrollStatus('pending');
-      showToast('Enrollment request sent! Awaiting admin approval.', true);
+      const result = await api.enrollCourse(courseId);
+      const enrollmentResult = result.data.data;
+      const requestStatus = enrollmentResult?.request?.status;
+      const alreadyEnrolled = enrollmentResult?.alreadyEnrolled === true;
+      if (alreadyEnrolled) {
+        setIsEnrolled(true);
+        setEnrollStatus('enrolled');
+        showToast('You are already enrolled in this course.', true);
+      } else {
+        setEnrollStatus(requestStatus === 'REJECTED' ? 'rejected' : 'pending');
+        showToast(
+          requestStatus === 'REJECTED'
+            ? 'Your previous enrollment request was rejected.'
+            : "Enrollment request sent! Awaiting your course teacher's approval.",
+          true,
+        );
+      }
       if (user?.id) invalidateCourseData(user.id);
-      fetchData({ background: true });
+      fetchData({ setActive: true, background: true });
     } catch (e: any) {
       const msg: string = e.message ?? '';
       if (msg.toLowerCase().includes('already enrolled')) {
@@ -2023,7 +2040,7 @@ export default function StudentCoursePage() {
                           <p className="text-sm font-bold text-blue-900">You're watching a free preview</p>
                           <p className="text-xs text-blue-700 mt-0.5">
                             {enrollStatus === 'pending'
-                              ? 'Your enrollment request is pending admin approval.'
+                              ? "Your enrollment request is pending your course teacher's approval."
                               : `Enroll to unlock all ${totalItems} items and track your progress.`}
                           </p>
                         </div>

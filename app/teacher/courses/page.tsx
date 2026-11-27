@@ -4,9 +4,10 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '../../components/AuthProvider';
 import Sidebar from '../../components/Sidebar';
-import { api } from '../../../lib/api';
+import { api, type EnrollmentRequest } from '../../../lib/api';
 import { useCache } from '../../../lib/useCache';
 import { cache, TTL } from '../../../lib/cache';
+import { subscribeToEnrollmentChanges, subscribeToEnrollmentRequestChanges } from '../../../lib/realtime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -43,7 +44,7 @@ const EMPTY_FORM: CourseFormData = { title: '', description: '', thumbnail: '', 
 // ─── Cache Keys ───────────────────────────────────────────────────────────────
 
 const getCacheKey = (page: number, search: string) =>
-  `teacher:courses:p${page}:${search ? `s${search}` : 'all'}`;
+  `teacher:courses:v3:p${page}:${search ? `s${search}` : 'all'}`;
 
 // ─── Font Awesome Loader ──────────────────────────────────────────────────────
 
@@ -386,19 +387,28 @@ function StudentsPanel({ course, onClose, onStudentRemoved }: {
   const [error, setError]       = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await api.teacher.getCourseStudents(course.id);
-        const raw = (res as any).data;
-        setStudents(Array.isArray(raw) ? raw : raw?.students ?? raw?.data ?? []);
-      } catch (e: any) {
-        setError(e.message || 'Failed to load students');
-      } finally {
-        setLoading(false);
-      }
-    })();
+  const loadStudents = useCallback(async () => {
+    try {
+      const res = await api.teacher.getCourseStudents(course.id);
+      setError(null);
+      const raw = (res as any).data;
+      setStudents(Array.isArray(raw) ? raw : raw?.students ?? raw?.data ?? []);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to load students');
+    } finally {
+      setLoading(false);
+    }
   }, [course.id]);
+
+  useEffect(() => {
+    void loadStudents();
+    const unsubscribe = subscribeToEnrollmentChanges(() => { void loadStudents(); });
+    window.addEventListener('focus', loadStudents);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', loadStudents);
+    };
+  }, [loadStudents]);
 
   const handleRemove = async (userId: string) => {
     setRemoving(userId);
@@ -496,13 +506,142 @@ function StudentsPanel({ course, onClose, onStudentRemoved }: {
   );
 }
 
+function EnrollmentRequestsPanel({ course, onClose, onRequestReviewed }: {
+  course: Course;
+  onClose: () => void;
+  onRequestReviewed: () => void;
+}) {
+  const [requests, setRequests] = useState<EnrollmentRequest[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionId, setActionId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const loadRequests = useCallback(async () => {
+    try {
+      const result = await api.teacher.getEnrollmentRequests(course.id);
+      setRequests(result.data);
+      setError(null);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to load enrollment requests');
+    } finally {
+      setLoading(false);
+    }
+  }, [course.id]);
+
+  useEffect(() => {
+    void loadRequests();
+    const unsubscribe = subscribeToEnrollmentRequestChanges(() => { void loadRequests(); });
+    window.addEventListener('focus', loadRequests);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', loadRequests);
+    };
+  }, [loadRequests]);
+
+  const reviewRequest = async (requestId: string, status: 'APPROVED' | 'REJECTED') => {
+    setActionId(requestId);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.teacher.reviewEnrollmentRequest(requestId, status);
+      setRequests(current => current.filter(request => request.id !== requestId));
+      setNotice(status === 'APPROVED' ? 'Request approved; the student is now enrolled.' : 'Enrollment request rejected.');
+      onRequestReviewed();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to review enrollment request');
+    } finally {
+      setActionId(null);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4"
+      style={{ background: 'rgba(15,32,64,0.65)', backdropFilter: 'blur(4px)' }}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-5 border-b border-slate-100"
+          style={{ background: 'linear-gradient(135deg, #0F2040 0%, #1E3A5F 100%)' }}>
+          <div>
+            <h2 className="text-sm font-black text-white">Enrollment Requests</h2>
+            <p className="text-xs text-blue-300 mt-0.5 truncate max-w-[300px]">{course.title}</p>
+          </div>
+          <button onClick={onClose} aria-label="Close enrollment requests"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-blue-300 hover:bg-white/10 hover:text-white transition-colors">
+            <i className="fa-solid fa-xmark text-sm" />
+          </button>
+        </div>
+
+        <div className="overflow-y-auto flex-1 px-6 py-4">
+          {loading && (
+            <div className="py-8 text-center text-sm text-slate-400">Loading requests...</div>
+          )}
+          {error && (
+            <div className="text-center py-8">
+              <i className="fa-solid fa-circle-exclamation text-red-400 text-2xl mb-2" />
+              <p className="text-sm text-slate-500">{error}</p>
+              <button onClick={() => void loadRequests()} className="mt-3 text-xs font-semibold text-blue-700 hover:text-blue-900">
+                Try again
+              </button>
+            </div>
+          )}
+          {notice && <p role="status" className="mb-3 rounded-lg bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700">{notice}</p>}
+          {!loading && !error && requests.length === 0 && (
+            <div className="text-center py-10">
+              <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center mx-auto mb-3">
+                <i className="fa-solid fa-user-clock text-xl text-slate-300" />
+              </div>
+              <p className="text-sm font-semibold text-slate-600">No pending requests</p>
+              <p className="text-xs text-slate-400 mt-1">New student requests for this course will appear here.</p>
+            </div>
+          )}
+          {!loading && !error && requests.map((request, index) => {
+            const studentName = request.user?.name || 'Student';
+            return (
+              <div key={request.id} className={`flex items-center gap-3 py-3 ${index ? 'border-t border-slate-50' : ''}`}>
+                <div className="w-9 h-9 rounded-full bg-blue-100 flex items-center justify-center text-blue-800 text-xs font-black shrink-0 overflow-hidden">
+                  {request.user?.avatar
+                    ? <img src={request.user.avatar} alt={studentName} className="w-full h-full object-cover" />
+                    : studentName.slice(0, 2).toUpperCase()}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-semibold text-slate-800 truncate">{studentName}</p>
+                  <p className="text-xs text-slate-400 truncate">
+                    {request.requestedAt ? `Requested ${new Date(request.requestedAt).toLocaleDateString()}` : 'Awaiting your review'}
+                  </p>
+                </div>
+                <button onClick={() => void reviewRequest(request.id, 'REJECTED')}
+                  disabled={actionId !== null}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 disabled:opacity-50">
+                  {actionId === request.id ? 'Saving...' : 'Reject'}
+                </button>
+                <button onClick={() => void reviewRequest(request.id, 'APPROVED')}
+                  disabled={actionId !== null}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50">
+                  {actionId === request.id ? 'Saving...' : 'Approve'}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="px-6 py-4 border-t border-slate-100">
+          <p className="text-xs text-slate-400 text-center">
+            {requests.length} pending request{requests.length !== 1 ? 's' : ''}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ─── Course Card ──────────────────────────────────────────────────────────────
 
-function CourseCard({ course, onEdit, onDelete, onViewStudents, onTogglePublish, toggling }: {
+function CourseCard({ course, onEdit, onDelete, onViewStudents, onViewRequests, onTogglePublish, toggling }: {
   course: Course;
   onEdit: (c: Course) => void;
   onDelete: (c: Course) => void;
   onViewStudents: (c: Course) => void;
+  onViewRequests: (c: Course) => void;
   onTogglePublish: (c: Course) => void;
   toggling: string | null;
 }) {
@@ -545,6 +684,11 @@ function CourseCard({ course, onEdit, onDelete, onViewStudents, onTogglePublish,
       </div>
 
       <div className="flex items-center gap-1 shrink-0">
+        <button onClick={() => onViewRequests(course)} title="Review enrollment requests"
+          aria-label={`Review enrollment requests for ${course.title}`}
+          className="w-8 h-8 flex items-center justify-center rounded-lg text-amber-500 hover:bg-amber-50 hover:text-amber-700 transition-colors">
+          <i className="fa-solid fa-user-clock text-xs" />
+        </button>
         <button onClick={() => onViewStudents(course)} title="View students"
           className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition-colors">
           <i className="fa-solid fa-users text-xs" />
@@ -596,6 +740,7 @@ export default function TeacherCoursesPage() {
   const [editTarget, setEditTarget]         = useState<Course | null>(null);
   const [deleteTarget, setDeleteTarget]     = useState<Course | null>(null);
   const [studentsTarget, setStudentsTarget] = useState<Course | null>(null);
+  const [requestsTarget, setRequestsTarget] = useState<Course | null>(null);
   const [saving, setSaving]     = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [toggling, setToggling] = useState<string | null>(null);
@@ -632,6 +777,14 @@ export default function TeacherCoursesPage() {
     { ttl: TTL.COURSES, enabled: !authLoading && !!user }
   );
 
+  useEffect(() => {
+    if (!user?.id || (user.role !== 'TEACHER' && user.role !== 'ADMIN')) return;
+    return subscribeToEnrollmentChanges(() => {
+      cache.invalidatePrefix('teacher:courses:');
+      void refresh();
+    });
+  }, [user, refresh]);
+
   const courses    = cachedData?.courses ?? [];
   const pagination = cachedData?.pagination ?? null;
 
@@ -651,7 +804,7 @@ export default function TeacherCoursesPage() {
         trailerUrl:  form.trailerUrl  || undefined,
       });
       setShowCreate(false);
-      showToast('Course created successfully.', true);
+      showToast('Course created as a draft. Add your materials, then publish it.', true);
       cache.invalidatePrefix('teacher:courses:');
       refresh();
     } catch (e: any) {
@@ -782,6 +935,16 @@ export default function TeacherCoursesPage() {
             onStudentRemoved={() => { void refresh(); }}
           />
         )}
+        {requestsTarget && (
+          <EnrollmentRequestsPanel
+            course={requestsTarget}
+            onClose={() => setRequestsTarget(null)}
+            onRequestReviewed={() => {
+              cache.invalidatePrefix('teacher:courses:');
+              void refresh();
+            }}
+          />
+        )}
 
         <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
           {/* Header */}
@@ -907,6 +1070,7 @@ export default function TeacherCoursesPage() {
                     <CourseCard key={course.id} course={course}
                       onEdit={setEditTarget} onDelete={setDeleteTarget}
                       onViewStudents={setStudentsTarget}
+                      onViewRequests={setRequestsTarget}
                       onTogglePublish={handleTogglePublish} toggling={toggling} />
                   ))}
                 </div>

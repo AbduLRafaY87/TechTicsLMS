@@ -7,6 +7,7 @@ import Sidebar from '../../components/Sidebar';
 import { api } from '../../../lib/api';
 import { cache, TTL } from '../../../lib/cache';
 import { CACHE_KEYS } from '../../../lib/cachedApi';
+import { subscribeToEnrollmentChanges } from '../../../lib/realtime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -224,6 +225,15 @@ export default function TeacherDashboard() {
     initialized.current = true;
     fetchData(user.id);
   }, [authLoading, user, router, fetchData]);
+
+  useEffect(() => {
+    if (!user?.id || (user.role !== 'TEACHER' && user.role !== 'ADMIN')) return;
+    return subscribeToEnrollmentChanges(() => {
+      cache.invalidate(teacherDashboardKey(user.id));
+      cache.invalidate(teacherCoursesKey(user.id));
+      void fetchData(user.id, true);
+    });
+  }, [user, fetchData]);
 
   // ── Focus revalidation ───────────────────────────────────────────────────────
   const userRef = useRef(user);

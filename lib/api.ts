@@ -89,13 +89,14 @@ export interface Module {
   id: string;
   courseId: string;
   title: string;
+  description?: string;
   order: number;
   createdAt: string;
   updatedAt: string;
 }
 
-export type CreateModuleData = Pick<Module, 'courseId' | 'title' | 'order'>;
-export type UpdateModuleData = Partial<Pick<Module, 'title' | 'order'>>;
+export type CreateModuleData = Pick<Module, 'courseId' | 'title' | 'order'> & Pick<Module, 'description'>;
+export type UpdateModuleData = Partial<Pick<Module, 'title' | 'description' | 'order'>>;
 
 export interface ReorderModulesData {
   moduleIds: string[];
@@ -109,13 +110,15 @@ export interface Lesson {
   title: string;
   content?: string;
   videoUrl?: string;
+  duration?: number;
   order: number;
+  isFree?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
-export type CreateLessonData = Pick<Lesson, 'moduleId' | 'title' | 'content' | 'videoUrl' | 'order'>;
-export type UpdateLessonData = Partial<Pick<Lesson, 'title' | 'content' | 'videoUrl' | 'order'>>;
+export type CreateLessonData = Pick<Lesson, 'moduleId' | 'title' | 'content' | 'videoUrl' | 'duration' | 'order' | 'isFree'>;
+export type UpdateLessonData = Partial<Pick<Lesson, 'title' | 'content' | 'videoUrl' | 'duration' | 'order' | 'isFree'>>;
 
 export interface ReorderLessonsData {
   lessonIds: string[];
@@ -394,8 +397,12 @@ export interface ChangePasswordData {
 type Row = Record<string, any>;
 type Mapper<T = Row> = (row: Row) => T;
 const response = <T>(data: T, status = 200): ApiResponse<T> => ({ data, status });
-function throwError(error: { message?: string } | null, operation: string): void {
-  if (error) throw new Error(`${operation}: ${error.message || 'Supabase request failed'}`);
+function throwError(error: { message?: string; code?: string } | null, operation: string): void {
+  if (!error) return;
+  if (error.code === 'PGRST202') {
+    throw new Error(`${operation}: the required Supabase function is missing from the schema cache. Apply the latest Supabase migration, then reload the schema cache.`);
+  }
+  throw new Error(`${operation}: ${error.message || 'Supabase request failed'}`);
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function camelize(value: any): any {
@@ -493,6 +500,16 @@ async function deleteRow(table: string, id: string): Promise<void> {
   if (!data) throw new Error(`${table} record was not found or deletion is not permitted by RLS.`);
 }
 function mapQuestion(row: Row): QuizQuestion { return { ...mapRow('questions', row), options: Array.isArray(row.options) ? row.options : [] }; }
+function mapCourseQuiz(row: Row, includeQuestionDetails: boolean): Row {
+  const quiz = mapRow('quizzes', row) as Row;
+  if (includeQuestionDetails) {
+    quiz.questions = (row.questions || []).map(mapQuestion);
+  } else {
+    quiz.totalQuestions = (row.questions || []).length;
+    delete quiz.questions;
+  }
+  return quiz;
+}
 function questionFields(data: CreateQuestionData | UpdateQuestionData): Row {
   const fields: Row = { ...data };
   if (fields.correctOption !== undefined) fields.correctOption = String(fields.correctOption);
@@ -775,37 +792,57 @@ export const api = {
     return response(data);
   },
 
-  getCourses: async (query = '') => response(await teacherCourses(query)),
-  getCourseById: async (id: string) => response(await getRow('courses', id)),
+  getCourses: async (query = '') => response(await listCourses(query, undefined, false, true)),
+  getCourseById: async (id: string) => {
+    const course = await getRow('courses', id) as Row;
+    return response({ ...course, ...await courseCurriculum(id, false) });
+  },
   createCourse: async (data: CreateCourseData) => {
     const { user } = await currentUser();
-    return response(await insertRow('courses', { ...data, teacherId: user.id }), 201);
+    return response(await insertRow('courses', { ...data, isPublished: false, teacherId: user.id }), 201);
   },
   updateCourse: async (id: string, data: UpdateCourseData) => response(await updateRow('courses', id, data)),
   deleteCourse: async (id: string) => { await deleteRow('courses', id); return response(null); },
   enrollCourse: async (id: string) => {
-    const { user } = await currentUser();
-    const request = await insertRow('enrollment_requests', { userId: user.id, courseId: id });
-    return response({ success: true, message: 'Enrollment request submitted.', data: { request } }, 201);
+    const { client } = await currentUser();
+    const { data, error } = await client.rpc('request_course_enrollment', { target_course_id: id });
+    throwError(error, 'Submitting enrollment request');
+    const result = data as Row;
+    const request = mapRow('enrollment_requests', result);
+    return response({
+      success: true,
+      message: result.alreadyEnrolled === true ? 'Already enrolled.' : 'Enrollment request submitted.',
+      data: { request, alreadyEnrolled: result.alreadyEnrolled === true },
+    }, request.status === 'PENDING' ? 201 : 200);
   },
   unenrollCourse: async (id: string) => {
-    const { client, user } = await currentUser();
-    const { data, error } = await client.from('enrollments').delete().eq('course_id', id).eq('user_id', user.id).select('id').maybeSingle();
+    const { client } = await currentUser();
+    const { data, error } = await client.rpc('unenroll_from_course', { target_course_id: id });
     throwError(error, 'Unenrolling from course');
-    if (!data) throw new Error('Enrollment was not found or deletion is not permitted by RLS.');
-    return response({ success: true, message: 'Enrollment removed.' });
+    return response(data);
   },
   getCourseStudents: async (id: string) => {
     const client = getSupabaseClient();
-    const { data, error } = await client.from('enrollments').select('user_id').eq('course_id', id);
+    const { data, error } = await client.from('enrollments').select('user_id,enrolled_at').eq('course_id', id).order('enrolled_at', { ascending: false });
     throwError(error, 'Loading course enrollments');
-    const ids = (data || []).map((row: Row) => row.user_id);
+    const enrollments = data || [];
+    const ids = Array.from(new Set(enrollments.map((row: Row) => row.user_id)));
     if (!ids.length) return response([] as User[]);
     const { data: profiles, error: profileError } = await client.from('public_profiles').select('*').in('id', ids);
     throwError(profileError, 'Loading enrolled student profiles');
-    return response((profiles || []).map((row: Row) => mapUser(row)));
+    const profileMap = new Map((profiles || []).map((row: Row) => [row.id, mapUser(row)]));
+    return response(enrollments.flatMap((enrollment: Row) => {
+      const student = profileMap.get(enrollment.user_id);
+      return student ? [{ ...student, enrolledAt: enrollment.enrolled_at }] : [];
+    }));
   },
   getEnrolledCourses: async () => api.getMyCourses(),
+  getMyEnrollmentCourseIds: async () => {
+    const { client, user } = await currentUser();
+    const { data, error } = await client.from('enrollments').select('course_id').eq('user_id', user.id);
+    throwError(error, 'Loading your course enrollments');
+    return response((data || []).map((row: Row) => String(row.course_id)));
+  },
   getMyCourses: async () => {
     const { client, user } = await currentUser();
     const { data, error } = await client.from('enrollments').select('course:courses(*)').eq('user_id', user.id);
@@ -821,6 +858,7 @@ export const api = {
   },
   admin: {
     getDashboard: async () => response(await dashboard('ADMIN')),
+    getCourses: async (query = '') => response(await listCourses(query, undefined, true)),
     getStudents: async (query = '') => response(await listRows('profiles', `${query}${query ? '&' : '?'}role=STUDENT`, ['role', 'id'])),
     getEnrollmentRequests: async (query = '') => response(await enrollmentRequests(query)),
     getEnrollmentRequestStats: async () => {
@@ -1033,23 +1071,34 @@ export const api = {
   },
   teacher: {
     getDashboard: async () => response(await dashboard('TEACHER')),
-    getCourses: async (query = '') => {
-      const courses = await listRows('courses', query, ['id', 'teacher_id', 'is_published']);
-      return response(await includeCourseCounts(courses));
+    getCourses: async (query = '') => response(await teacherCourses(query)),
+    getEnrollmentRequests: async (courseId: string) => response(await enrollmentRequests(
+      `?courseId=${encodeURIComponent(courseId)}&status=PENDING`,
+    )),
+    reviewEnrollmentRequest: async (id: string, status: 'APPROVED' | 'REJECTED', note?: string) => {
+      const { data, error } = await getSupabaseClient().rpc('review_enrollment_request', {
+        request_id: id,
+        new_status: status,
+        note: note ?? null,
+      });
+      throwError(error, status === 'APPROVED' ? 'Approving enrollment request' : 'Rejecting enrollment request');
+      return response(data);
     },
-    getCourseById: async (id: string) => api.getCourseById(id),
+    getCourseById: async (id: string) => response(await getRow('courses', id)),
     createCourse: async (data: CreateCourseData) => api.createCourse(data),
     updateCourse: async (id: string, data: UpdateCourseData) => api.updateCourse(id, data),
     deleteCourse: async (id: string) => api.deleteCourse(id),
     toggleCoursePublish: async (id: string) => { const course = await getRow('courses', id) as Row; return response(await updateRow('courses', id, { isPublished: !course.isPublished })); },
     getCourseStudents: async (courseId: string) => api.getCourseStudents(courseId),
     removeStudentFromCourse: async (courseId: string, userId: string) => {
-      const { data, error } = await getSupabaseClient().from('enrollments').delete().eq('course_id', courseId).eq('user_id', userId).select('id').maybeSingle();
+      const { data, error } = await getSupabaseClient().rpc('remove_student_from_course', {
+        target_course_id: courseId,
+        target_user_id: userId,
+      });
       throwError(error, 'Removing student from course');
-      if (!data) throw new Error('Enrollment was not found or deletion is not permitted by RLS.');
-      return response(null);
+      return response(data);
     },
-    getCourseModules: async (courseId: string) => api.getModules(courseId),
+    getCourseModules: async (courseId: string) => response(await courseModules(courseId, true)),
     createModule: async (courseId: string, data: Omit<CreateModuleData, 'courseId'>) => api.createModule({ ...data, courseId }),
     reorderModules: async (courseId: string, data: ReorderModulesData) => {
       const client = getSupabaseClient();
@@ -1281,10 +1330,100 @@ async function includeCourseCounts(courses: Row[]): Promise<Row[]> {
   (modulesResult.data || []).forEach((row: Row) => moduleCounts.set(row.course_id, (moduleCounts.get(row.course_id) || 0) + 1));
   return courses.map((course: Row) => ({ ...course, _count: { enrollments: enrollmentCounts.get(course.id) || 0, modules: moduleCounts.get(course.id) || 0 } }));
 }
-async function teacherCourses(query: string): Promise<Row[]> {
+async function listCourses(query: string, teacherId?: string, includeCounts = false, publishedOnly = false): Promise<Row> {
+  const params = queryParams(query);
+  const requestedPage = Number(params.get('page'));
+  const requestedLimit = Number(params.get('limit'));
+  const page = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const limit = Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 200) : 12;
+  const search = params.get('search')?.trim();
+  const client = getSupabaseClient();
+  let request = client.from('courses').select('*', { count: 'exact' }).order('created_at', { ascending: false });
+  if (teacherId) request = request.eq('teacher_id', teacherId);
+  if (publishedOnly) request = request.eq('is_published', true);
+  if (search) request = request.ilike('title', `%${search}%`);
+  const { data, error, count } = await request.range((page - 1) * limit, page * limit - 1);
+  throwError(error, 'Loading courses');
+  let courses = (data || []).map((row: Row) => mapRow('courses', row));
+  if (includeCounts) courses = await includeCourseCounts(courses);
+  const total = count || 0;
+  return {
+    courses,
+    pagination: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  };
+}
+
+async function teacherCourses(query: string): Promise<Row> {
   const { user } = await currentUser();
-  const courses = await listRows('courses', `${query}${query ? '&' : '?'}teacherId=${encodeURIComponent(user.id)}`, ['id', 'teacher_id', 'is_published']);
-  return includeCourseCounts(courses);
+  return listCourses(query, user.id, true);
+}
+
+async function courseQuizzes(courseId: string, moduleIds: string[] | null, includeDrafts: boolean): Promise<Row[]> {
+  if (moduleIds && !moduleIds.length) return [];
+  const client = getSupabaseClient();
+  const columns = includeDrafts ? '*, questions(*)' : '*, questions(id)';
+  let request = client.from('quizzes').select(columns);
+  if (moduleIds) {
+    request = request.eq('course_id', courseId).in('module_id', moduleIds);
+  } else {
+    request = request.eq('course_id', courseId).is('module_id', null);
+  }
+  if (!includeDrafts) request = request.eq('is_published', true).eq('status', 'PUBLISHED');
+  const { data, error } = await request.order('created_at', { ascending: true });
+  throwError(error, 'Loading course quizzes');
+  return (data || []).map((row: Row) => mapCourseQuiz(row, includeDrafts));
+}
+
+async function courseAssignments(courseId: string, moduleIds: string[] | null, includeDrafts: boolean): Promise<Row[]> {
+  if (moduleIds && !moduleIds.length) return [];
+  const client = getSupabaseClient();
+  let request = client.from('assignments').select('*');
+  if (moduleIds) {
+    request = request.eq('course_id', courseId).in('module_id', moduleIds);
+  } else {
+    request = request.eq('course_id', courseId).is('module_id', null);
+  }
+  if (!includeDrafts) request = request.eq('is_published', true);
+  const { data, error } = await request.order('created_at', { ascending: true });
+  throwError(error, 'Loading course assignments');
+  return (data || []).map((row: Row) => mapRow('assignments', row));
+}
+
+async function courseModules(courseId: string, includeDrafts: boolean): Promise<Row[]> {
+  const client = getSupabaseClient();
+  let request = client.from('modules').select('*').eq('course_id', courseId).order('order');
+  if (!includeDrafts) request = request.eq('is_published', true);
+  const { data, error } = await request;
+  throwError(error, 'Loading course modules');
+  const modules = data || [];
+  if (!modules.length) return [];
+
+  const moduleIds = modules.map((module: Row) => module.id);
+  let lessonRequest = client.from('lessons').select('*').in('module_id', moduleIds).order('order');
+  if (!includeDrafts) lessonRequest = lessonRequest.eq('is_published', true);
+  const [lessonsResult, quizzes, assignments] = await Promise.all([
+    lessonRequest,
+    courseQuizzes(courseId, moduleIds, includeDrafts),
+    courseAssignments(courseId, moduleIds, includeDrafts),
+  ]);
+  throwError(lessonsResult.error, 'Loading course lessons');
+  const lessons = lessonsResult.data || [];
+
+  return modules.map((module: Row) => ({
+    ...mapRow('modules', module),
+    lessons: lessons.filter((lesson: Row) => lesson.module_id === module.id).map((lesson: Row) => mapRow('lessons', lesson)),
+    quizzes: quizzes.filter((quiz: Row) => quiz.moduleId === module.id),
+    assignments: assignments.filter((assignment: Row) => assignment.moduleId === module.id),
+  }));
+}
+
+async function courseCurriculum(courseId: string, includeDrafts: boolean): Promise<Row> {
+  const [modules, quizzes, assignments] = await Promise.all([
+    courseModules(courseId, includeDrafts),
+    courseQuizzes(courseId, null, includeDrafts),
+    courseAssignments(courseId, null, includeDrafts),
+  ]);
+  return { modules, quizzes, assignments };
 }
 async function attendanceSummary(query: string): Promise<Row> {
   const rows = await listRows('attendance', query, ['course_id', 'user_id', 'date', 'status']);
@@ -1407,11 +1546,19 @@ async function discussionById(id: string): Promise<Discussion> {
 async function enrichEnrollmentRequests(rows: Row[]): Promise<EnrollmentRequest[]> {
   if (!rows.length) return [];
   const client = getSupabaseClient();
-  const userIds = Array.from(new Set(rows.map(row => row.user_id)));
-  const courseIds = Array.from(new Set(rows.map(row => row.course_id)));
+  const userIds = Array.from(new Set(rows
+    .map(row => row.user_id ?? row.userId)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0)));
+  const courseIds = Array.from(new Set(rows
+    .map(row => row.course_id ?? row.courseId)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0)));
   const [profilesResult, coursesResult] = await Promise.all([
-    client.from('public_profiles').select('*').in('id', userIds),
-    client.from('courses').select('id,title,thumbnail,teacher_id').in('id', courseIds),
+    userIds.length
+      ? client.from('public_profiles').select('*').in('id', userIds)
+      : { data: [], error: null },
+    courseIds.length
+      ? client.from('courses').select('id,title,thumbnail,teacher_id').in('id', courseIds)
+      : { data: [], error: null },
   ]);
   throwError(profilesResult.error, 'Loading enrollment student metadata');
   throwError(coursesResult.error, 'Loading enrollment course metadata');
@@ -1425,8 +1572,10 @@ async function enrichEnrollmentRequests(rows: Row[]): Promise<EnrollmentRequest[
   const teachers = new Map((teachersResult.data || []).map((profile: Row) => [profile.id, profile]));
   const courseMap = new Map(courses.map((course: Row) => [course.id, course]));
   return rows.map(row => {
-    const profile = profiles.get(row.user_id) as Row | undefined;
-    const course = courseMap.get(row.course_id) as Row | undefined;
+    const userId = row.user_id ?? row.userId;
+    const courseId = row.course_id ?? row.courseId;
+    const profile = profiles.get(userId) as Row | undefined;
+    const course = courseMap.get(courseId) as Row | undefined;
     const teacher = course && teachers.get(course.teacher_id) as Row | undefined;
     return {
       ...mapRow('enrollment_requests', row),

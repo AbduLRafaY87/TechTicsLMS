@@ -1221,7 +1221,7 @@ export const api = {
 async function dashboard(role: UserRole): Promise<Row> {
   const { user, client } = await currentUser();
   if (role === 'TEACHER') {
-    const courses = await teacherCourses('');
+    const { courses } = await teacherCourses('');
     const courseIds = courses.map((course: Row) => course.id);
     const [assignmentsResult, enrollmentsResult, notificationResult] = await Promise.all([
       courseIds.length ? client.from('assignments').select('id,title,course_id').in('course_id', courseIds) : { data: [], error: null },
